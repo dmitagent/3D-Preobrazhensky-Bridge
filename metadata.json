@@ -1,0 +1,6 @@
+{
+  "name": "Мост 3D",
+  "description": "Интерактивная 3D-модель моста Преображенского через Новый Днепр в Запорожье с анимацией транспорта, сменой времени суток, режимом нагрузок и инженерной справкой.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Bridge 3D</string>
+    <string name="bridge_title">Preobrazhensky Bridge</string>
+    <string name="bridge_subtitle">New Dnieper • Zaporizhzhia</string>
+    <string name="cd_toggle_pins">Show or hide engineering pins</string>
+    <string name="cd_share_snapshot">Capture and share 3D scene snapshot</string>
+    <string name="cd_reset_camera">Reset camera angle</string>
+    <string name="cd_toggle_hud">Hide or show interface</string>
+    <string name="share_snapshot_chooser">Share Preobrazhensky Bridge snapshot</string>
+    <string name="snapshot_error">Could not save screenshot</string>
+</resources>

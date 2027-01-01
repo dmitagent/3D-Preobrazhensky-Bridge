@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Мост 3D</string>
+    <string name="bridge_title">Мост Преображенского</string>
+    <string name="bridge_subtitle">Новый Днепр • Запорожье</string>
+    <string name="cd_toggle_pins">Показать или скрыть инженерные точки</string>
+    <string name="cd_share_snapshot">Сделать и отправить снимок 3D-сцены</string>
+    <string name="cd_reset_camera">Сбросить ракурс камеры</string>
+    <string name="cd_toggle_hud">Скрыть или показать интерфейс</string>
+    <string name="share_snapshot_chooser">Поделиться снимком моста Преображенского</string>
+    <string name="snapshot_error">Не удалось сохранить снимок экрана</string>
+</resources>
