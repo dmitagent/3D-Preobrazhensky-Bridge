@@ -4,13 +4,14 @@ import android.opengl.GLES20
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Interleaved vertex layout for WORLD shader:
- *   pos (3) + normal (3) + color (4) + mat (4) = 14 floats (56 bytes) per vertex.
+ * Interleaved vertex layout for textured WORLD shader:
+ *   pos (3) + normal (3) + color (4) + mat (4) + uv (2) = 16 floats (64 bytes) per vertex.
  */
 class GlMesh(
     val vertexCount: Int,
@@ -21,6 +22,7 @@ class GlMesh(
         normLoc: Int,
         colLoc: Int,
         matLoc: Int,
+        uvLoc: Int,
         mode: Int = GLES20.GL_TRIANGLES,
     ) {
         if (vertexCount == 0 || vboId == 0) return
@@ -34,6 +36,8 @@ class GlMesh(
         GLES20.glVertexAttribPointer(colLoc, 4, GLES20.GL_FLOAT, false, stride, 6 * 4)
         GLES20.glEnableVertexAttribArray(matLoc)
         GLES20.glVertexAttribPointer(matLoc, 4, GLES20.GL_FLOAT, false, stride, 10 * 4)
+        GLES20.glEnableVertexAttribArray(uvLoc)
+        GLES20.glVertexAttribPointer(uvLoc, 2, GLES20.GL_FLOAT, false, stride, 14 * 4)
         GLES20.glDrawArrays(mode, 0, vertexCount)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     }
@@ -97,18 +101,18 @@ data class MatColor(
     val roughness: Float = 0.78f,
     val emissive: Float = 0f,
     val stress: Float = 0f,
-    val matType: Float = 0f, // 0=concrete, 1=rock, 2=foliage, 3=metal/asphalt, 4=emissive
+    val matType: Float = 0f, // 0=concrete, 1=rock, 2=foliage, 3=metal/asphalt/glass, 4=emissive
+    val uvScale: Float = 0.055f, // world-meter texture tiling scale
 )
 
-class MeshBuilder(initialFloats: Int = 8192) {
+class MeshBuilder(initialFloats: Int = 16384) {
     companion object {
-        const val FLOATS_PER_VERTEX = 14
+        const val FLOATS_PER_VERTEX = 16
     }
 
     private var data = FloatArray(initialFloats)
     private var size = 0
 
-    // Optional wireframe accumulator
     private var lineData: FloatArray? = null
     private var lineSize = 0
 
@@ -133,8 +137,29 @@ class MeshBuilder(initialFloats: Int = 8192) {
         }
     }
 
-    fun vertex(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float, c: MatColor, stressOverride: Float = -1f) {
+    fun vertex(
+        x: Float, y: Float, z: Float,
+        nx: Float, ny: Float, nz: Float,
+        c: MatColor,
+        stressOverride: Float = -1f,
+        u: Float? = null,
+        v: Float? = null,
+    ) {
         ensureCapacity(FLOATS_PER_VERTEX)
+        // Automatic tri-planar world-space UV projection so concrete blocks & stone never stretch!
+        val uu: Float
+        val vv: Float
+        if (u != null && v != null) {
+            uu = u; vv = v
+        } else {
+            val ax = abs(nx); val ay = abs(ny); val az = abs(nz)
+            val s = c.uvScale
+            when {
+                ay >= ax && ay >= az -> { uu = x * s; vv = z * s }
+                ax >= az -> { uu = z * s; vv = y * s }
+                else -> { uu = x * s; vv = y * s }
+            }
+        }
         val i = size
         data[i] = x; data[i + 1] = y; data[i + 2] = z
         data[i + 3] = nx; data[i + 4] = ny; data[i + 5] = nz
@@ -143,6 +168,8 @@ class MeshBuilder(initialFloats: Int = 8192) {
         data[i + 11] = c.emissive
         data[i + 12] = if (stressOverride >= 0f) stressOverride else c.stress
         data[i + 13] = c.matType
+        data[i + 14] = uu
+        data[i + 15] = vv
         size += FLOATS_PER_VERTEX
     }
 
@@ -193,9 +220,6 @@ class MeshBuilder(initialFloats: Int = 8192) {
         }
     }
 
-    /**
-     * Adds an axis-aligned box with outward-facing normals.
-     */
     fun addBox(
         minX: Float, minY: Float, minZ: Float,
         maxX: Float, maxY: Float, maxZ: Float,
@@ -211,17 +235,11 @@ class MeshBuilder(initialFloats: Int = 8192) {
         val p101 = Vec3(maxX, minY, maxZ)
         val p111 = Vec3(maxX, maxY, maxZ)
         val p011 = Vec3(minX, maxY, maxZ)
-        // +Z front
         addQuad(p001, p101, p111, p011, col, stressOverride, stressOverride, stressOverride, stressOverride, wireframe)
-        // -Z back
         addQuad(p100, p000, p010, p110, col, stressOverride, stressOverride, stressOverride, stressOverride, wireframe)
-        // +X right
         addQuad(p101, p100, p110, p111, col, stressOverride, stressOverride, stressOverride, stressOverride, wireframe)
-        // -X left
         addQuad(p000, p001, p011, p010, col, stressOverride, stressOverride, stressOverride, stressOverride, wireframe)
-        // +Y top
         addQuad(p011, p111, p110, p010, col, stressOverride, stressOverride, stressOverride, stressOverride, wireframe)
-        // -Y bottom
         addQuad(p000, p100, p101, p001, col, stressOverride, stressOverride, stressOverride, stressOverride, wireframe)
     }
 
@@ -230,8 +248,16 @@ class MeshBuilder(initialFloats: Int = 8192) {
     }
 
     /**
-     * Vertical tapered cylinder/octagonal prism (great for piers, poles, lamp posts, tree trunks).
+     * Smooth loft between two rings of 3D points (ideal for the streamlined Soviet Meteor hydrofoil!).
      */
+    fun addLoftRing(ringA: List<Vec3>, ringB: List<Vec3>, col: MatColor) {
+        val n = ringA.size
+        for (i in 0 until n) {
+            val next = (i + 1) % n
+            addQuad(ringA[i], ringA[next], ringB[next], ringB[i], col)
+        }
+    }
+
     fun addCylinderY(
         cx: Float, cz: Float,
         yBottom: Float, yTop: Float,
@@ -252,18 +278,11 @@ class MeshBuilder(initialFloats: Int = 8192) {
             val p2 = Vec3(cx + c1 * rTop, yTop, cz + s1 * rTop)
             val p3 = Vec3(cx + c0 * rTop, yTop, cz + s0 * rTop)
             addQuad(p0, p1, p2, p3, col)
-            if (capTop) {
-                addTri(Vec3(cx, yTop, cz), p3, p2, col)
-            }
-            if (capBottom) {
-                addTri(Vec3(cx, yBottom, cz), p1, p0, col)
-            }
+            if (capTop) addTri(Vec3(cx, yTop, cz), p3, p2, col)
+            if (capBottom) addTri(Vec3(cx, yBottom, cz), p1, p0, col)
         }
     }
 
-    /**
-     * Stylized low-poly pine or broad-leaf crown cone/dome for Khortytsia & embankment greenery.
-     */
     fun addCone(cx: Float, yBottom: Float, cz: Float, height: Float, radius: Float, segments: Int, col: MatColor) {
         val apex = Vec3(cx, yBottom + height, cz)
         val step = (Math.PI * 2.0 / segments).toFloat()
@@ -292,23 +311,14 @@ class MeshBuilder(initialFloats: Int = 8192) {
         }
     }
 
-    /**
-     * Adds a sleek beam along an arbitrary 3D segment (used for arch bracing, catenary struts, railings).
-     */
     fun addBeam(a: Vec3, b: Vec3, halfWidth: Float, halfHeight: Float, col: MatColor, wireframe: Boolean = false) {
         val dir = (b - a).normalized()
-        val refUp = if (kotlin.math.abs(dir.y) < 0.92f) Vec3(0f, 1f, 0f) else Vec3(0f, 0f, 1f)
+        val refUp = if (abs(dir.y) < 0.92f) Vec3(0f, 1f, 0f) else Vec3(0f, 0f, 1f)
         val side = dir.cross(refUp).normalized() * halfWidth
         val up = side.cross(dir).normalized() * halfHeight
 
-        val a0 = a - side - up
-        val a1 = a + side - up
-        val a2 = a + side + up
-        val a3 = a - side + up
-        val b0 = b - side - up
-        val b1 = b + side - up
-        val b2 = b + side + up
-        val b3 = b - side + up
+        val a0 = a - side - up; val a1 = a + side - up; val a2 = a + side + up; val a3 = a - side + up
+        val b0 = b - side - up; val b1 = b + side - up; val b2 = b + side + up; val b3 = b - side + up
 
         addQuad(a0, b0, b1, a1, col, captureEdges = wireframe)
         addQuad(a1, b1, b2, a2, col, captureEdges = wireframe)

@@ -43,11 +43,14 @@ class BridgeGlRenderer(
     private var skyProgram = 0
     private var lineProgram = 0
 
+    private var textures: ProceduralTextures? = null
     private var sceneMeshes: BridgeMeshBuilder.SceneMeshes? = null
     private var dynamicMeshes: TrafficMeshBuilder.DynamicMeshes? = null
+    private var initStage = 0
 
     // World shader locations
-    private var wPos = 0; private var wNorm = 0; private var wCol = 0; private var wMat = 0
+    private var wPos = 0; private var wNorm = 0; private var wCol = 0; private var wMat = 0; private var wUv = 0
+    private var wTex = 0; private var wUseTex = 0
     private var wMVP = 0; private var wModel = 0; private var wCamPos = 0
     private var wSunDir = 0; private var wSunCol = 0; private var wSkyCol = 0; private var wGroundCol = 0
     private var wFogCol = 0; private var wFogDens = 0; private var wNight = 0; private var wTime = 0
@@ -58,6 +61,8 @@ class BridgeGlRenderer(
     private var waCamPos = 0; private var waSunDir = 0; private var waSunCol = 0
     private var waSkyZen = 0; private var waSkyHor = 0; private var waWaterDeep = 0
     private var waFogCol = 0; private var waFogDens = 0; private var waNight = 0
+    private var waMeteorPos = 0; private var waMeteorFwd = 0; private var waShowMeteor = 0
+    private var waTrainX = 0; private var waShowTrain = 0
 
     // Sky shader locations
     private var sPos = 0; private var sMVP = 0; private var sSunDir = 0; private var sSunCol = 0
@@ -82,13 +87,11 @@ class BridgeGlRenderer(
     private var lastPinReportMs = 0L
     private var lastTelemetryReportMs = 0L
 
-    // Animated traffic states
     private var trainX = -80f
     private var carOffsetsEast = floatArrayOf(-260f, -135f, -10f, 118f, 220f)
     private var carOffsetsWest = floatArrayOf(255f, 120f, -45f, -195f)
-    private var bargeZ = -210f
+    private var meteorZ = -180f
 
-    // Reusable lighting color arrays (zero GC per frame)
     private val sunColor = FloatArray(3)
     private val skyZenith = FloatArray(3)
     private val skyMid = FloatArray(3)
@@ -115,10 +118,13 @@ class BridgeGlRenderer(
 
         cacheUniformLocations()
 
+        textures?.release()
         sceneMeshes?.releaseAll()
         dynamicMeshes?.releaseAll()
-        sceneMeshes = BridgeMeshBuilder.buildAll()
-        dynamicMeshes = TrafficMeshBuilder.buildAll()
+        textures = null
+        sceneMeshes = null
+        dynamicMeshes = null
+        initStage = 0
 
         lastFrameMs = SystemClock.elapsedRealtime()
     }
@@ -128,6 +134,9 @@ class BridgeGlRenderer(
         wNorm = GLES20.glGetAttribLocation(worldProgram, "aNormal")
         wCol = GLES20.glGetAttribLocation(worldProgram, "aColor")
         wMat = GLES20.glGetAttribLocation(worldProgram, "aMat")
+        wUv = GLES20.glGetAttribLocation(worldProgram, "aUv")
+        wTex = GLES20.glGetUniformLocation(worldProgram, "uTex")
+        wUseTex = GLES20.glGetUniformLocation(worldProgram, "uUseTex")
         wMVP = GLES20.glGetUniformLocation(worldProgram, "uMVP")
         wModel = GLES20.glGetUniformLocation(worldProgram, "uModel")
         wCamPos = GLES20.glGetUniformLocation(worldProgram, "uCamPos")
@@ -157,6 +166,11 @@ class BridgeGlRenderer(
         waFogCol = GLES20.glGetUniformLocation(waterProgram, "uFogColor")
         waFogDens = GLES20.glGetUniformLocation(waterProgram, "uFogDensity")
         waNight = GLES20.glGetUniformLocation(waterProgram, "uNightFactor")
+        waMeteorPos = GLES20.glGetUniformLocation(waterProgram, "uMeteorPos")
+        waMeteorFwd = GLES20.glGetUniformLocation(waterProgram, "uMeteorFwd")
+        waShowMeteor = GLES20.glGetUniformLocation(waterProgram, "uShowMeteor")
+        waTrainX = GLES20.glGetUniformLocation(waterProgram, "uTrainX")
+        waShowTrain = GLES20.glGetUniformLocation(waterProgram, "uShowTrain")
 
         sPos = GLES20.glGetAttribLocation(skyProgram, "aPos")
         sMVP = GLES20.glGetUniformLocation(skyProgram, "uMVP")
@@ -183,6 +197,13 @@ class BridgeGlRenderer(
         Matrix.perspectiveM(projMatrix, 0, fov, aspect, 2.5f, 2600f)
     }
 
+    private fun bindTexture(texId: Int) {
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+        GLES20.glUniform1i(wTex, 0)
+        GLES20.glUniform1f(wUseTex, 1.0f)
+    }
+
     override fun onDrawFrame(gl: GL10?) {
         val now = SystemClock.elapsedRealtime()
         val dt = ((now - lastFrameMs) / 1000f).coerceIn(0.001f, 0.05f)
@@ -200,12 +221,30 @@ class BridgeGlRenderer(
         GLES20.glClearColor(fogColor[0], fogColor[1], fogColor[2], 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
 
+        // Present the very first frame immediately so SurfaceSyncGroup never hits its 1000ms timeout,
+        // then upload procedural textures and build geometry across subsequent frames.
+        if (initStage == 0) {
+            initStage = 1
+            return
+        }
+        if (initStage == 1) {
+            textures = ProceduralTextures.generateAll()
+            initStage = 2
+            return
+        }
+        if (initStage == 2) {
+            sceneMeshes = BridgeMeshBuilder.buildAll()
+            dynamicMeshes = TrafficMeshBuilder.buildAll()
+            initStage = 3
+        }
+
         val scene = sceneMeshes ?: return
         val dyn = dynamicMeshes ?: return
+        val tex = textures ?: return
         val eye = camera.eyePos
-        val fogDens = if (cfg.renderMode == RenderMode.WIREFRAME) 0.00055f else 0.00072f + nightFactor * 0.00025f
+        val fogDens = if (cfg.renderMode == RenderMode.WIREFRAME) 0.00052f else 0.00068f + nightFactor * 0.00024f
 
-        // 1. Atmospheric Sky Dome (centered on camera so it feels infinitely far!)
+        // 1. Atmospheric Sky Dome
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_CULL_FACE)
         GLES20.glUseProgram(skyProgram)
@@ -218,12 +257,12 @@ class BridgeGlRenderer(
         GLES20.glUniform3fv(sZen, 1, skyZenith, 0)
         GLES20.glUniform3fv(sMid, 1, skyMid, 0)
         GLES20.glUniform3fv(sHor, 1, skyHorizon, 0)
-        GLES20.glUniform1f(sTime, simTime)
+        GLES20.glUniform1f(sTime, simTime % 314.159f)
         GLES20.glUniform1f(sNight, nightFactor)
         scene.skyDome.draw(sPos)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
 
-        // 2. Main Lit World Geometry
+        // 2. Textured World Geometry
         val isWire = cfg.renderMode == RenderMode.WIREFRAME
         val isStress = cfg.renderMode == RenderMode.STRESS
         val isCutaway = cfg.renderMode == RenderMode.CUTAWAY
@@ -237,50 +276,74 @@ class BridgeGlRenderer(
         GLES20.glUniform3fv(wFogCol, 1, fogColor, 0)
         GLES20.glUniform1f(wFogDens, fogDens)
         GLES20.glUniform1f(wNight, nightFactor)
-        GLES20.glUniform1f(wTime, simTime)
+        GLES20.glUniform1f(wTime, simTime % 314.159f)
         GLES20.glUniform1f(wStressMode, if (isStress) 1f else 0f)
         GLES20.glUniform1f(wTrainX, trainX)
         GLES20.glUniform1f(wCutaway, if (isCutaway) 1f else 0f)
         GLES20.glUniform1f(wAlpha, if (isWire) 0.24f else 1.0f)
 
-        // Static world uses identity model matrix
         GLES20.glUniformMatrix4fv(wModel, 1, false, identityMatrix, 0)
         GLES20.glUniformMatrix4fv(wMVP, 1, false, vpMatrix, 0)
 
         if (isWire) {
-            // Subtle dark ghost fill for blueprint depth readability
+            GLES20.glUniform1f(wUseTex, 0f)
             GLES20.glDepthMask(false)
-            scene.bridgeCore.draw(wPos, wNorm, wCol, wMat)
+            scene.concreteBridge.draw(wPos, wNorm, wCol, wMat, wUv)
             GLES20.glDepthMask(true)
         } else {
-            scene.bridgeCore.draw(wPos, wNorm, wCol, wMat)
-            scene.decksAndRailings.draw(wPos, wNorm, wCol, wMat)
-            scene.lampsAndBeacons.draw(wPos, wNorm, wCol, wMat)
+            // Aged sandy-ochre concrete bridge & pylon towers
+            bindTexture(tex.concreteTexId)
+            scene.concreteBridge.draw(wPos, wNorm, wCol, wMat, wUv)
+
+            // Dressed granite masonry pier plinths & cutwaters
+            bindTexture(tex.graniteTexId)
+            scene.granitePiers.draw(wPos, wNorm, wCol, wMat, wUv)
+
+            // Textured asphalt highway deck
+            bindTexture(tex.asphaltTexId)
+            scene.asphaltDeck.draw(wPos, wNorm, wCol, wMat, wUv)
+
+            // Textured gravel railway ballast
+            bindTexture(tex.ballastTexId)
+            scene.ballastDeck.draw(wPos, wNorm, wCol, wMat, wUv)
+
+            // Crisp rails, railings, T-shaped catenary masts & lamps
+            GLES20.glUniform1f(wUseTex, 0f)
+            scene.detailsMetal.draw(wPos, wNorm, wCol, wMat, wUv)
+            scene.lampsAndBeacons.draw(wPos, wNorm, wCol, wMat, wUv)
         }
 
         if (cfg.showWaterAndLandscape && !isWire) {
             GLES20.glUniform1f(wStressMode, 0f)
             GLES20.glUniform1f(wCutaway, 0f)
             GLES20.glUniform1f(wAlpha, if (isCutaway) 0.48f else 1.0f)
-            scene.terrain.draw(wPos, wNorm, wCol, wMat)
-            scene.trees.draw(wPos, wNorm, wCol, wMat)
-            scene.skyline.draw(wPos, wNorm, wCol, wMat)
+
+            bindTexture(tex.terrainTexId)
+            scene.terrainRock.draw(wPos, wNorm, wCol, wMat, wUv)
+
+            bindTexture(tex.foliageTexId)
+            scene.terrainGrass.draw(wPos, wNorm, wCol, wMat, wUv)
+            scene.trees.draw(wPos, wNorm, wCol, wMat, wUv)
+
+            GLES20.glUniform1f(wUseTex, 0f)
+            scene.skyline.draw(wPos, wNorm, wCol, wMat, wUv)
             GLES20.glUniform1f(wAlpha, 1.0f)
         }
 
-        // 3. Dynamic animated traffic (Train, Cars, City Bus, River Barge, Birds)
+        // 3. Dynamic animated traffic + FLYING SOVIET «МЕТЕОР» HYDROFOIL
         if (!isWire) {
             GLES20.glUniform1f(wStressMode, 0f)
             GLES20.glUniform1f(wCutaway, 0f)
+            GLES20.glUniform1f(wUseTex, 0f)
             if (cfg.showTrain) drawTrain(dyn)
             if (cfg.showTraffic) drawRoadTraffic(dyn)
             if (cfg.showBargeAndBirds && cfg.showWaterAndLandscape) {
-                drawRiverBarge(dyn)
+                drawMeteorHydrofoil(dyn)
                 drawSoaringBirds(dyn)
             }
         }
 
-        // 4. Animated Dnieper River Surface (slightly translucent for realism)
+        // 4. Animated Dnieper River Surface
         if (cfg.showWaterAndLandscape && !isWire) {
             GLES20.glUseProgram(waterProgram)
             GLES20.glUniformMatrix4fv(waMVP, 1, false, vpMatrix, 0)
@@ -295,10 +358,17 @@ class BridgeGlRenderer(
             GLES20.glUniform3fv(waFogCol, 1, fogColor, 0)
             GLES20.glUniform1f(waFogDens, fogDens)
             GLES20.glUniform1f(waNight, nightFactor)
+            val mCurveX = -58f + sin(meteorZ * 0.008f) * 18f
+            val mYawRad = (cos(meteorZ * 0.008f) * 11f) * (PI.toFloat() / 180f)
+            GLES20.glUniform2f(waMeteorPos, mCurveX, meteorZ)
+            GLES20.glUniform2f(waMeteorFwd, sin(mYawRad), cos(mYawRad))
+            GLES20.glUniform1f(waShowMeteor, if (cfg.showBargeAndBirds) 1f else 0f)
+            GLES20.glUniform1f(waTrainX, trainX)
+            GLES20.glUniform1f(waShowTrain, if (cfg.showTrain) 1f else 0f)
             scene.waterGrid.draw(waPos)
         }
 
-        // 5. Crisp Blueprint Wireframe / Animated Force-Flow Stress Vectors overlay
+        // 5. Wireframe & dynamic stress-flow arrows overlay
         if (isWire || isStress) {
             GLES20.glUseProgram(lineProgram)
             GLES20.glUniformMatrix4fv(lMVP, 1, false, vpMatrix, 0)
@@ -315,7 +385,7 @@ class BridgeGlRenderer(
             }
         }
 
-        // 6. Project 3D Hotspot Pins into screen space (~30 Hz throttled to stay silky & light)
+        // 6. Project 3D Hotspot Pins (~30 Hz)
         if (cfg.showHotspots && now - lastPinReportMs >= 32L) {
             lastPinReportMs = now
             val pins = BridgeKnowledge.hotspots.map { h ->
@@ -331,7 +401,7 @@ class BridgeGlRenderer(
             onPinsProjected(pins)
         }
 
-        // 7. Live engineering telemetry readout (~5 Hz)
+        // 7. Live load telemetry (~5 Hz)
         if (now - lastTelemetryReportMs >= 200L) {
             lastTelemetryReportMs = now
             val trainLoad = if (cfg.showTrain && abs(trainX) < 280f) {
@@ -350,22 +420,30 @@ class BridgeGlRenderer(
             onTelemetryTick(trainLoad, roadLoad, spanIdx)
         }
 
-        // 8. Optional Snapshot Capture
         pendingSnapshotCallback?.let { cb ->
             pendingSnapshotCallback = null
             cb(captureFramebuffer())
         }
     }
 
-    private fun drawInstance(mesh: GlMesh, tx: Float, ty: Float, tz: Float, yawDeg: Float = 0f, scale: Float = 1f) {
+    private fun drawInstance(
+        mesh: GlMesh,
+        tx: Float, ty: Float, tz: Float,
+        yawDeg: Float = 0f,
+        pitchDeg: Float = 0f,
+        rollDeg: Float = 0f,
+        scale: Float = 1f,
+    ) {
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, tx, ty, tz)
         if (yawDeg != 0f) Matrix.rotateM(modelMatrix, 0, yawDeg, 0f, 1f, 0f)
+        if (pitchDeg != 0f) Matrix.rotateM(modelMatrix, 0, pitchDeg, 1f, 0f, 0f)
+        if (rollDeg != 0f) Matrix.rotateM(modelMatrix, 0, rollDeg, 0f, 0f, 1f)
         if (scale != 1f) Matrix.scaleM(modelMatrix, 0, scale, scale, scale)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
         GLES20.glUniformMatrix4fv(wModel, 1, false, modelMatrix, 0)
         GLES20.glUniformMatrix4fv(wMVP, 1, false, mvpMatrix, 0)
-        mesh.draw(wPos, wNorm, wCol, wMat)
+        mesh.draw(wPos, wNorm, wCol, wMat, wUv)
     }
 
     private fun drawTrain(dyn: TrafficMeshBuilder.DynamicMeshes) {
@@ -382,23 +460,26 @@ class BridgeGlRenderer(
 
     private fun drawRoadTraffic(dyn: TrafficMeshBuilder.DynamicMeshes) {
         val y = BridgeDimensions.ROAD_SURFACE_Y + 0.16f
-        val laneEastZ = 2.05f
-        val laneWestZ = -2.05f
         for ((i, ox) in carOffsetsEast.withIndex()) {
-            if (i == 2) {
-                drawInstance(dyn.bus, ox, y, laneEastZ, 0f)
-            } else {
-                drawInstance(dyn.cars[i % dyn.cars.size], ox, y, laneEastZ, 0f)
-            }
+            if (i == 2) drawInstance(dyn.bus, ox, y, 2.05f, 0f)
+            else drawInstance(dyn.cars[i % dyn.cars.size], ox, y, 2.05f, 0f)
         }
         for ((i, ox) in carOffsetsWest.withIndex()) {
-            drawInstance(dyn.cars[(i + 2) % dyn.cars.size], ox, y, laneWestZ, 180f)
+            drawInstance(dyn.cars[(i + 2) % dyn.cars.size], ox, y, -2.05f, 180f)
         }
     }
 
-    private fun drawRiverBarge(dyn: TrafficMeshBuilder.DynamicMeshes) {
-        val bob = sin(simTime * 1.4f) * 0.22f
-        drawInstance(dyn.riverBarge, -58f, BridgeDimensions.WATER_Y + bob, bargeZ, 0f)
+    /**
+     * Iconic Soviet «Метеор» hydrofoil flying fast right under the sweeping main arch
+     * with subtle agile pitch-up trim and gentle roll!
+     */
+    private fun drawMeteorHydrofoil(dyn: TrafficMeshBuilder.DynamicMeshes) {
+        val curveX = -58f + sin(meteorZ * 0.008f) * 18f
+        val yaw = cos(meteorZ * 0.008f) * 11f
+        val bob = sin(simTime * 2.8f) * 0.16f
+        val pitch = -2.2f + sin(simTime * 1.9f) * 0.65f // slight nose-up hydrofoil lift!
+        val roll = -yaw * 0.25f
+        drawInstance(dyn.meteorHydrofoil, curveX, BridgeDimensions.WATER_Y + bob, meteorZ, yaw, pitch, roll, 1.05f)
     }
 
     private fun drawSoaringBirds(dyn: TrafficMeshBuilder.DynamicMeshes) {
@@ -407,9 +488,9 @@ class BridgeGlRenderer(
             val r = 68f + (i % 3) * 34f
             val bx = -135f + cos(angle) * r
             val bz = sin(angle) * r * 0.85f
-            val by = 56f + (i % 3) * 8f + sin(simTime * 2.2f + i) * 1.8f
+            val by = 60f + (i % 3) * 8f + sin(simTime * 2.2f + i) * 1.8f
             val yaw = (-angle * (180f / PI.toFloat()))
-            drawInstance(dyn.bird, bx, by, bz, yaw, 0.9f + (i % 2) * 0.25f)
+            drawInstance(dyn.bird, bx, by, bz, yaw, scale = 0.9f + (i % 2) * 0.25f)
         }
     }
 
@@ -426,36 +507,27 @@ class BridgeGlRenderer(
             carOffsetsWest[i] -= effDt * (18f + (i % 2) * 3.0f)
             if (carOffsetsWest[i] < -325f) carOffsetsWest[i] = 325f
         }
-        bargeZ += effDt * 8.5f
-        if (bargeZ > 260f) bargeZ = -260f
+        // Meteor flies fast along the Dnieper channel!
+        meteorZ += effDt * 22.0f
+        if (meteorZ > 260f) meteorZ = -260f
     }
 
-    /**
-     * Smoothly interpolates physical sky, fog, sun/moon position, ambient light,
-     * and night floodlighting across the full 24-hour cycle.
-     * Returns nightFactor in 0..1.
-     */
     private fun computeLighting(hour: Float): Float {
         val h = ((hour % 24f) + 24f) % 24f
-        // Sun azimuth arcs across the river dramatically so arches cast crisp dimensional contrast
-        val sunProgress = (h - 6f) / 12f // 0 sunrise, 0.5 noon, 1.0 sunset
+        val sunProgress = (h - 6f) / 12f
         val elRad = if (h in 5.5f..19.5f) {
             sin(GlMath.clamp((h - 5.5f) / 14.0f, 0f, 1f) * PI.toFloat()) * 1.08f
-        } else {
-            0.48f // elevated moon position
-        }
+        } else 0.48f
         val azRad = -1.25f + GlMath.clamp(sunProgress, -0.15f, 1.15f) * 2.5f
-        val dist = 1f
-        sunDir[0] = dist * cos(elRad) * sin(azRad)
-        sunDir[1] = dist * sin(elRad)
-        sunDir[2] = dist * cos(elRad) * cos(azRad)
+        sunDir[0] = cos(elRad) * sin(azRad)
+        sunDir[1] = sin(elRad)
+        sunDir[2] = cos(elRad) * cos(azRad)
 
-        // Key palettes: Night, Dawn, Day, Sunset
-        val nightZen = floatArrayOf(0.03f, 0.06f, 0.14f)
-        val nightMid = floatArrayOf(0.06f, 0.12f, 0.24f)
-        val nightHor = floatArrayOf(0.11f, 0.16f, 0.28f)
-        val nightSun = floatArrayOf(0.38f, 0.48f, 0.68f) // crisp cool moonlight
-        val nightWater = floatArrayOf(0.02f, 0.05f, 0.10f)
+        val nightZen = floatArrayOf(0.04f, 0.09f, 0.22f) // deep cobalt twilight blue (Photo 2!)
+        val nightMid = floatArrayOf(0.09f, 0.17f, 0.34f)
+        val nightHor = floatArrayOf(0.18f, 0.25f, 0.42f)
+        val nightSun = floatArrayOf(0.42f, 0.54f, 0.76f)
+        val nightWater = floatArrayOf(0.03f, 0.07f, 0.16f)
 
         val dawnZen = floatArrayOf(0.18f, 0.28f, 0.52f)
         val dawnMid = floatArrayOf(0.62f, 0.46f, 0.56f)
@@ -463,71 +535,29 @@ class BridgeGlRenderer(
         val dawnSun = floatArrayOf(1.00f, 0.72f, 0.48f)
         val dawnWater = floatArrayOf(0.07f, 0.16f, 0.24f)
 
-        val dayZen = floatArrayOf(0.18f, 0.44f, 0.78f)
-        val dayMid = floatArrayOf(0.45f, 0.68f, 0.89f)
-        val dayHor = floatArrayOf(0.76f, 0.86f, 0.94f)
-        val daySun = floatArrayOf(1.00f, 0.96f, 0.89f)
-        val dayWater = floatArrayOf(0.06f, 0.22f, 0.34f)
+        val dayZen = floatArrayOf(0.18f, 0.46f, 0.80f)
+        val dayMid = floatArrayOf(0.46f, 0.70f, 0.90f)
+        val dayHor = floatArrayOf(0.76f, 0.87f, 0.95f)
+        val daySun = floatArrayOf(1.00f, 0.96f, 0.88f)
+        val dayWater = floatArrayOf(0.06f, 0.22f, 0.36f)
 
-        val duskZen = floatArrayOf(0.13f, 0.20f, 0.40f)
-        val duskMid = floatArrayOf(0.58f, 0.36f, 0.42f)
+        val duskZen = floatArrayOf(0.14f, 0.22f, 0.44f)
+        val duskMid = floatArrayOf(0.58f, 0.38f, 0.44f)
         val duskHor = floatArrayOf(0.98f, 0.56f, 0.28f)
         val duskSun = floatArrayOf(1.00f, 0.66f, 0.32f)
-        val duskWater = floatArrayOf(0.05f, 0.13f, 0.22f)
+        val duskWater = floatArrayOf(0.05f, 0.14f, 0.24f)
 
         val nightFactor: Float
         when {
-            h < 5.5f -> {
-                copy(nightZen, skyZenith); copy(nightMid, skyMid); copy(nightHor, skyHorizon)
-                copy(nightSun, sunColor); copy(nightWater, waterDeep); nightFactor = 1f
-            }
-            h < 8.5f -> {
-                val t = GlMath.smoothStep(5.5f, 8.5f, h)
-                GlMath.colorLerp(nightZen, dawnZen, t, skyZenith)
-                GlMath.colorLerp(nightMid, dawnMid, t, skyMid)
-                GlMath.colorLerp(nightHor, dawnHor, t, skyHorizon)
-                GlMath.colorLerp(nightSun, dawnSun, t, sunColor)
-                GlMath.colorLerp(nightWater, dawnWater, t, waterDeep)
-                nightFactor = 1f - t
-            }
-            h < 11.0f -> {
-                val t = GlMath.smoothStep(8.5f, 11.0f, h)
-                GlMath.colorLerp(dawnZen, dayZen, t, skyZenith)
-                GlMath.colorLerp(dawnMid, dayMid, t, skyMid)
-                GlMath.colorLerp(dawnHor, dayHor, t, skyHorizon)
-                GlMath.colorLerp(dawnSun, daySun, t, sunColor)
-                GlMath.colorLerp(dawnWater, dayWater, t, waterDeep)
-                nightFactor = 0f
-            }
-            h < 16.5f -> {
-                copy(dayZen, skyZenith); copy(dayMid, skyMid); copy(dayHor, skyHorizon)
-                copy(daySun, sunColor); copy(dayWater, waterDeep); nightFactor = 0f
-            }
-            h < 19.2f -> {
-                val t = GlMath.smoothStep(16.5f, 19.2f, h)
-                GlMath.colorLerp(dayZen, duskZen, t, skyZenith)
-                GlMath.colorLerp(dayMid, duskMid, t, skyMid)
-                GlMath.colorLerp(dayHor, duskHor, t, skyHorizon)
-                GlMath.colorLerp(daySun, duskSun, t, sunColor)
-                GlMath.colorLerp(dayWater, duskWater, t, waterDeep)
-                nightFactor = GlMath.smoothStep(17.8f, 19.2f, h) * 0.45f
-            }
-            h < 21.0f -> {
-                val t = GlMath.smoothStep(19.2f, 21.0f, h)
-                GlMath.colorLerp(duskZen, nightZen, t, skyZenith)
-                GlMath.colorLerp(duskMid, nightMid, t, skyMid)
-                GlMath.colorLerp(duskHor, nightHor, t, skyHorizon)
-                GlMath.colorLerp(duskSun, nightSun, t, sunColor)
-                GlMath.colorLerp(duskWater, nightWater, t, waterDeep)
-                nightFactor = GlMath.lerp(0.45f, 1f, t)
-            }
-            else -> {
-                copy(nightZen, skyZenith); copy(nightMid, skyMid); copy(nightHor, skyHorizon)
-                copy(nightSun, sunColor); copy(nightWater, waterDeep); nightFactor = 1f
-            }
+            h < 5.5f -> { copy(nightZen, skyZenith); copy(nightMid, skyMid); copy(nightHor, skyHorizon); copy(nightSun, sunColor); copy(nightWater, waterDeep); nightFactor = 1f }
+            h < 8.5f -> { val t = GlMath.smoothStep(5.5f, 8.5f, h); GlMath.colorLerp(nightZen, dawnZen, t, skyZenith); GlMath.colorLerp(nightMid, dawnMid, t, skyMid); GlMath.colorLerp(nightHor, dawnHor, t, skyHorizon); GlMath.colorLerp(nightSun, dawnSun, t, sunColor); GlMath.colorLerp(nightWater, dawnWater, t, waterDeep); nightFactor = 1f - t }
+            h < 11.0f -> { val t = GlMath.smoothStep(8.5f, 11.0f, h); GlMath.colorLerp(dawnZen, dayZen, t, skyZenith); GlMath.colorLerp(dawnMid, dayMid, t, skyMid); GlMath.colorLerp(dawnHor, dayHor, t, skyHorizon); GlMath.colorLerp(dawnSun, daySun, t, sunColor); GlMath.colorLerp(dawnWater, dayWater, t, waterDeep); nightFactor = 0f }
+            h < 16.5f -> { copy(dayZen, skyZenith); copy(dayMid, skyMid); copy(dayHor, skyHorizon); copy(daySun, sunColor); copy(dayWater, waterDeep); nightFactor = 0f }
+            h < 19.2f -> { val t = GlMath.smoothStep(16.5f, 19.2f, h); GlMath.colorLerp(dayZen, duskZen, t, skyZenith); GlMath.colorLerp(dayMid, duskMid, t, skyMid); GlMath.colorLerp(dayHor, duskHor, t, skyHorizon); GlMath.colorLerp(daySun, duskSun, t, sunColor); GlMath.colorLerp(dayWater, duskWater, t, waterDeep); nightFactor = GlMath.smoothStep(17.8f, 19.2f, h) * 0.45f }
+            h < 21.0f -> { val t = GlMath.smoothStep(19.2f, 21.0f, h); GlMath.colorLerp(duskZen, nightZen, t, skyZenith); GlMath.colorLerp(duskMid, nightMid, t, skyMid); GlMath.colorLerp(duskHor, nightHor, t, skyHorizon); GlMath.colorLerp(duskSun, nightSun, t, sunColor); GlMath.colorLerp(duskWater, nightWater, t, waterDeep); nightFactor = GlMath.lerp(0.45f, 1f, t) }
+            else -> { copy(nightZen, skyZenith); copy(nightMid, skyMid); copy(nightHor, skyHorizon); copy(nightSun, sunColor); copy(nightWater, waterDeep); nightFactor = 1f }
         }
 
-        // Fog mirrors horizon haze softly; ground bounce mirrors river tint
         fogColor[0] = skyHorizon[0] * 0.94f
         fogColor[1] = skyHorizon[1] * 0.94f
         fogColor[2] = skyHorizon[2] * 0.96f
@@ -543,23 +573,20 @@ class BridgeGlRenderer(
 
     private fun captureFramebuffer(): Bitmap? {
         return try {
-            val w = viewportWidth
-            val h = viewportHeight
+            val w = viewportWidth; val h = viewportHeight
             val buffer = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
             GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
             buffer.rewind()
-            val pixels = IntArray(w * h)
-            val row = IntArray(w)
+            val pixels = IntArray(w * h); val row = IntArray(w)
             for (y in 0 until h) {
                 for (x in 0 until w) {
                     val r = buffer.get().toInt() and 0xFF
                     val g = buffer.get().toInt() and 0xFF
                     val b = buffer.get().toInt() and 0xFF
-                    buffer.get() // skip alpha; force opaque PNG
+                    buffer.get()
                     row[x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
-                val dstRow = (h - 1 - y) * w
-                System.arraycopy(row, 0, pixels, dstRow, w)
+                System.arraycopy(row, 0, pixels, (h - 1 - y) * w, w)
             }
             Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
         } catch (_: Throwable) {
@@ -568,9 +595,12 @@ class BridgeGlRenderer(
     }
 
     fun release() {
+        textures?.release()
         sceneMeshes?.releaseAll()
         dynamicMeshes?.releaseAll()
+        textures = null
         sceneMeshes = null
         dynamicMeshes = null
+        initStage = 0
     }
 }
